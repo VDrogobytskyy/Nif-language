@@ -2,15 +2,7 @@
 .version: 0.3
 
 .vars(
-	a	int
-	b	int
-	d	float
-	s	string
-	q	int
-	p	int
-	x	float
-	neg	int
-	n	float
+	suuum	float
 )
 
 .funcs(
@@ -20,51 +12,10 @@
 )
 
 .code(
-	a	l-val
-	7	int
-	=	assign_op
-	b	l-val
+	suuum	l-val
 	2	int
-	=	assign_op
-	d	l-val
-	1.5	float
-	=	assign_op
-	s	l-val
-	"Nif"	string
-	=	assign_op
-	q	l-val
-	a	r-val
-	b	r-val
-	/	math_op
-	f2i	conv
-	=	assign_op
-	p	l-val
-	b	r-val
 	i2f	conv
 	3	int
-	i2f	conv
-	^	pow_op
-	f2i	conv
-	=	assign_op
-	x	l-val
-	a	r-val
-	i2f	conv
-	d	r-val
-	2	int
-	i2f	conv
-	*	math_op
-	+	math_op
-	=	assign_op
-	neg	l-val
-	a	r-val
-	NEG	math_op
-	10	int
-	+	math_op
-	=	assign_op
-	n	l-val
-	2	int
-	i2f	conv
-	2	int
 	i2f	conv
 	3	int
 	i2f	conv
@@ -75,27 +26,6 @@
 	f2i	conv
 	i2f	conv
 	=	assign_op
-	n	r-val
-	OUT	out_op
-	"Hello, "	string
-	s	r-val
-	CAT	cat_op
-	OUT	out_op
-	n	l-val
-	INP	inp_op
-	s2f	conv
-	=	assign_op
-	q	r-val
-	OUT	out_op
-	p	r-val
-	OUT	out_op
-	x	r-val
-	OUT	out_op
-	neg	r-val
-	OUT	out_op
-	n	r-val
-	2	int
-	i2f	conv
-	*	math_op
+	suuum	r-val
 	OUT	out_op
 )

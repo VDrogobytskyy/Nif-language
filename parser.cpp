@@ -374,7 +374,7 @@ void Parser::parseVariableDeclaration() {
         sem.checkAssignType(id.lexeme, expr_Type, id.line);
         if (delcared_type == "Double" && expr_Type == "Int") { // КП4/КП5: Int -> Double
             postfixCodeGen("i2f", "conv");
-            cilCodeGen("conv.r8");
+            emitCilConvR8();
         }
         postfixCodeGen("=", "assign_op");                     // КП4
         emitCilStoreIndirect(delcared_type);                  // КП5
@@ -419,7 +419,7 @@ void Parser::parseConstantDeclaration() {
     sem.checkAssignType(id.lexeme, expr_Type, id.line);
     if (delcared_type == "Double" && expr_Type == "Int") {    // КП4/КП5
         postfixCodeGen("i2f", "conv");
-        cilCodeGen("conv.r8");
+        emitCilConvR8();
     }
     postfixCodeGen("=", "assign_op");                         // КП4
     emitCilStoreIndirect(delcared_type);                      // КП5
@@ -796,7 +796,7 @@ void Parser::parseReturnStatement() {
             std::string exprType = parseExpression();
             if (curMod->nifReturnType == "Double" && exprType == "Int") {
                 postfixCodeGen("i2f", "conv");
-                cilCodeGen("conv.r8");
+                emitCilConvR8();
             } else if (curMod->nifReturnType != exprType) {
                 std::cerr << "[Semantic Error]\nIn line: " << retTok.line
                           << ": ReturnTypeMismatch - function '" << curMod->name
@@ -911,7 +911,7 @@ void Parser::parseIdentifierStatement() {
         }
         if (currentType == "Double" && expr_Type == "Int") {    // КП4/КП5: Int -> Double
             postfixCodeGen("i2f", "conv");
-            cilCodeGen("conv.r8");
+            emitCilConvR8();
         }
         postfixCodeGen("=", "assign_op");                     // КП4
         emitCilStoreIndirect(currentType);                    // КП5
@@ -1270,7 +1270,7 @@ void Parser::parseArgument(const FuncParam* expectedParam, int argIdx) {
         if (expectedParam) {
             if (expectedParam->type == "Double" && argType == "Int") {
                 postfixCodeGen("i2f", "conv");
-                cilCodeGen("conv.r8");
+                emitCilConvR8();
             } else if (expectedParam->type != argType) {
                 std::cerr << "[Semantic Error]\nIn line: " << argTok.line
                           << ": ArgumentTypeMismatch - parameter '" << expectedParam->name
@@ -1457,14 +1457,14 @@ std::string Parser::genBinaryOp(const std::string& lType, const std::string& op,
             cilCodeGen("ceq");
         }
     } else if (op == "**") {
-        if (rType == "Int") cilCodeGen("conv.r8");
-        if (lType == "Int") cilInsertAt(lEndCil, "conv.r8");
+        if (rType == "Int") emitCilConvR8();
+        if (lType == "Int") emitCilConvR8At(lEndCil);
         cilCodeGen("call float64 [mscorlib]System.Math::Pow(float64, float64)");
         if (resType == "Int") cilCodeGen("conv.i4");
     } else {
         if (lNum && rNum && lType != rType) {
-            if (lType == "Int") cilInsertAt(lEndCil, "conv.r8");
-            else                cilCodeGen("conv.r8");
+            if (lType == "Int") emitCilConvR8At(lEndCil);
+            else                emitCilConvR8();
         }
         if (isRel) {
             if (op == "==")      { cilCodeGen("ceq"); }
@@ -1689,6 +1689,23 @@ void Parser::cilCodeGen(const std::string& instr) {
 void Parser::cilInsertAt(size_t pos, const std::string& instr) {
     if (!curMod) return;
     curMod->cilCode.insert(curMod->cilCode.begin() + pos, instr);
+}
+
+void Parser::emitCilConvR8() {
+    if (curMod && !curMod->cilCode.empty() && curMod->cilCode.back() == "conv.i4") {
+        curMod->cilCode.pop_back();
+    } else {
+        cilCodeGen("conv.r8");
+    }
+}
+
+void Parser::emitCilConvR8At(size_t pos) {
+    if (!curMod) return;
+    if (pos > 0 && pos <= curMod->cilCode.size() && curMod->cilCode[pos - 1] == "conv.i4") {
+        curMod->cilCode.erase(curMod->cilCode.begin() + (pos - 1));
+    } else {
+        cilInsertAt(pos, "conv.r8");
+    }
 }
 
 void Parser::emitCilVarAddress(const VarSymb* v) {

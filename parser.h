@@ -147,6 +147,8 @@ class Parser {
         std::string registerCilGlobal(const std::string& name, const std::string& nifType);
         void cilCodeGen(const std::string& instr);
         void cilInsertAt(size_t pos, const std::string& instr);
+        void emitCilConvR8();
+        void emitCilConvR8At(size_t pos);
         void emitCilVarAddress(const VarSymb* v);
         void emitCilVarLoad(const VarSymb* v);
         void emitCilLoadIndirect(const std::string& nifType);
