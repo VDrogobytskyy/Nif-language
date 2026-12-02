@@ -65,5 +65,13 @@ int main(int argc, char* argv[]) {
         std::cout << "\nPostfix-code saved in file: " << postfixFile << "\n";
     }
 
+    // КП5: генерація та збереження CIL-коду (.il) для віртуальної машини .NET CLR
+    std::string cilFile = std::string(argv[1]);
+    cilFile = cilFile.substr(0, cilFile.rfind(".nif")) + ".il";
+    parser.printCilCode();
+    if (parser.saveCilCode(cilFile)) {
+        std::cout << "\nCIL-code saved in file: " << cilFile << "\n";
+    }
+
     return 0;
 }

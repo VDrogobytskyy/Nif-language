@@ -11,10 +11,23 @@
 #include <iomanip>
 #include <set>
 
+struct CilRecord {
+    std::string name;
+    std::vector<std::pair<std::string, std::string>> fields; // {fieldName, nifType}
+};
+
+struct CilGlobal {
+    std::string cilName;
+    std::string nifType;
+    std::string cilType;
+};
+
 struct CodeModule{
     std::string name;
     std::string returnType = "Void";
+    std::string nifReturnType = "Void";
     int arity = 0; // к-сть параметрів
+    std::vector<FuncParam> params;
     std::vector<std::pair<std::string, std::string>> postfixCode;
     std::map<std::string, int> tableOfLabels;
 
@@ -25,6 +38,12 @@ struct CodeModule{
     std::unordered_map<std::string, std::string> pendingPsmNames;
     std::set<std::string> calledFuncs;
     std::string exitLabel;
+
+    // КП5: структури модуля для CIL (.NET CLR)
+    std::vector<std::pair<std::string, std::string>> cilLocals;
+    std::set<std::string> cilUsedNames;
+    std::vector<std::string> cilCode;
+    std::unordered_map<std::string, std::string> pendingCilNames;
 };
 
 class Parser {
@@ -86,17 +105,26 @@ class Parser {
         std::string parseUnaryExpr();
         std::string parsePostfixExpr();
         std::string parsePrimaryExpr();
-        int parseArguments();
-        void parseArgument();
+        int parseArguments(const FuncSymb* fn);
+        void parseArgument(const FuncParam* expectedParam, int argIdx);
+        std::string parseLValueAddress(const SymbolRow& id, VarSymb* varInfo, bool checkConst, bool allowPsmUnsupported, const std::string& psmCtx);
 
         semantic sem;
 
         std::string checkBinaryOp(const std::string& lType, const std::string& op, const std::string& rType, int line);
 
         std::map<std::string, CodeModule> modules;
+        std::vector<std::string> moduleOrder;
         CodeModule* curMod = nullptr;
 
         int labelCounter = 0;
+
+        bool psmSupported = true;
+        std::string psmUnsupportedMsg;
+
+        std::vector<CilRecord> cilRecords;
+        std::vector<CilGlobal> cilGlobals;
+        std::set<std::string> cilGlobalNames;
 
         std::string exitLabel;        // мітка кінця програми (для return у main)
         void postfixCodeGen(const std::string& lex, const std::string& tok);
@@ -108,7 +136,27 @@ class Parser {
         std::string psmName(const std::string& name);
         void genUnsupported(const std::string& what, int line);
         void genIntToDoubleAt(size_t pos);
-        std::string genBinaryOp(const std::string& lType, const std::string& op, const std::string& rType, size_t lEnd, int line);
+        std::string genBinaryOp(const std::string& lType, const std::string& op, const std::string& rType, size_t lEnd, size_t lEndCil, int line);
+
+        // КП5: допоміжні методи генерації CIL (.NET CLR)
+        std::string cilId(const std::string& name) const;
+        std::string toCilType(const std::string& nifType) const;
+        std::string toCilTypeToken(const std::string& nifType) const;
+        std::string toCilParamType(const FuncParam& p) const;
+        std::string registerCilLocal(const std::string& name, const std::string& nifType);
+        std::string registerCilGlobal(const std::string& name, const std::string& nifType);
+        void cilCodeGen(const std::string& instr);
+        void cilInsertAt(size_t pos, const std::string& instr);
+        void emitCilVarAddress(const VarSymb* v);
+        void emitCilVarLoad(const VarSymb* v);
+        void emitCilLoadIndirect(const std::string& nifType);
+        void emitCilStoreIndirect(const std::string& nifType);
+        void emitCilArrayLoad(const std::string& elemType);
+        void emitCilDefaultArrayInit(const VarSymb* v);
+        void emitCilDefaultReturn(const std::string& nifType);
+        void emitCilCall(const FuncSymb* fn);
+        void emitCilPrint(const std::string& exprType);
+        void emitCilReadConvert(const std::string& targetType);
 
     public:
         Parser(const std::vector<SymbolRow>& symbols, bool enableTrace = true);
@@ -117,4 +165,8 @@ class Parser {
         void printPostfixCode();
         bool savePostfixCode(const std::string& fileName);
         void saveModule(const CodeModule& mod, const std::string& filePath, const std::string& baseName);
+
+        // КП5: вивід та збереження CIL (.il)
+        void printCilCode();
+        bool saveCilCode(const std::string& fileName);
 };

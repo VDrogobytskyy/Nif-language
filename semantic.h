@@ -19,6 +19,8 @@ struct VarSymb{
     bool isAssigned;
     int lineNum;
     std::string psmName;
+    std::string cilName;
+    VarStorage storage = VarStorage::Local;
 };
 
 struct FuncParam {

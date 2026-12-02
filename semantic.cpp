@@ -34,7 +34,8 @@ void semantic::declareVar(std::string lexem, std::string type, bool ifconst, int
     s.VarName = lexem;
     s.isConst = ifconst;
     s.VarType = type;
-    s.isAssigned = false;
+    bool isComposite = (type.size() > 2 && type.front() == '[' && type.back() == ']') || hasRecord(type);
+    s.isAssigned = isComposite;
     s.lineNum = line;
 
     curScope[lexem] = s;
@@ -116,16 +117,23 @@ FuncSymb* semantic::findFunc(const std::string& name) {
 void semantic::declareRecord(const std::string& recName, const std::unordered_map<std::string, std::string>& fields) {
     tableOfRecords[recName] = fields;
 }
-bool semantic::hasRecord(const std::string& recName) {
+bool semantic::hasRecord(const std::string& recName) const {
     return tableOfRecords.find(recName) != tableOfRecords.end();
 }
-bool semantic::hasRecordField(const std::string& recName, const std::string& fieldName) {
+bool semantic::hasRecordField(const std::string& recName, const std::string& fieldName) const {
     auto it = tableOfRecords.find(recName);
     if (it != tableOfRecords.end()) {
         return it->second.find(fieldName) != it->second.end();
     }
     return false;
 }
-std::string semantic::getRecordFieldType(const std::string& recName, const std::string& fieldName) {
-    return tableOfRecords[recName][fieldName];
+std::string semantic::getRecordFieldType(const std::string& recName, const std::string& fieldName) const {
+    auto it = tableOfRecords.find(recName);
+    if (it != tableOfRecords.end()) {
+        auto fit = it->second.find(fieldName);
+        if (fit != it->second.end()) {
+            return fit->second;
+        }
+    }
+    return "";
 }

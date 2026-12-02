@@ -4,7 +4,12 @@
 // Конструктор: приймає вектор карток-токенів від Lexer
 Parser::Parser(const std::vector<SymbolRow>& symbols, bool enableTrace) 
     : tableOfSymb(symbols), len_tableOfSymb(symbols.size()), numRow(0), indt(0), trace(enableTrace) {
-        modules["main"] = CodeModule{"main", "void", 0};
+        modules["main"] = CodeModule{};
+        modules["main"].name = "main";
+        modules["main"].returnType = "void";
+        modules["main"].nifReturnType = "Void";
+        modules["main"].arity = 0;
+        moduleOrder.push_back("main");
         curMod = &modules["main"];
     }
 
@@ -86,10 +91,15 @@ bool Parser::parseToken(const std::string& lexeme, const std::string& token) {
 bool Parser::run() {
     if (trace) std::cout << "\n>>> Початок семантичного аналізу <<<\n";
     parseProgram();
-    if (modules.count("main") && !modules["main"].exitLabel.empty()) {
+    if (modules.count("main")) {
         CodeModule* saved = curMod;
         curMod = &modules["main"];
-        placeLabel(modules["main"].exitLabel);
+        if (!modules["main"].exitLabel.empty()) {
+            placeLabel(modules["main"].exitLabel);
+        }
+        if (curMod->cilCode.empty() || curMod->cilCode.back() != "ret") {
+            cilCodeGen("ret");
+        }
         curMod = saved;
     }
     if (trace) std::cout << "\n>>> Семантичний аналіз завершився успішно! <<<\n";
@@ -152,6 +162,8 @@ void Parser::parseRecordDeclaration() {
     parseToken("{", "brackets_op");
 
     std::unordered_map<std::string, std::string> fields;
+    CilRecord cilRec;
+    cilRec.name = recId.lexeme;
     while (getSymb().lexeme == "var") {
         parseToken("var", "keyword");
         SymbolRow fId = getSymb();
@@ -159,11 +171,13 @@ void Parser::parseRecordDeclaration() {
         parseToken(":", "punct");
         std::string fType = parseType();
         fields[fId.lexeme] = fType;
+        cilRec.fields.push_back({fId.lexeme, fType});
     }
 
     parseToken("}", "brackets_op");
 
     sem.declareRecord(recId.lexeme, fields);
+    cilRecords.push_back(cilRec);
 
     if (trace) predIndt();
 }
@@ -205,8 +219,14 @@ void Parser::parseFunctionDeclaration() {
         CodeModule& newMod = modules[fnName];
         newMod.name = fnName;
         newMod.returnType = toPsmType(return_type, fn.line);
+        newMod.nifReturnType = return_type;
         newMod.arity = static_cast<int>(pendingParams.size());
+        newMod.params = pendingParams;
         newMod.exitLabel = "";
+        for (const auto& p : pendingParams) {
+            newMod.cilUsedNames.insert(p.name);
+        }
+        moduleOrder.push_back(fnName);
         curMod = &newMod;
     }
     hasReturn = false;
@@ -223,6 +243,11 @@ void Parser::parseFunctionDeclaration() {
             if (return_type == "Void" && (curMod->postfixCode.empty() || curMod->postfixCode.back().first != "RET")) {
                 postfixCodeGen("RET", "RET");
             }
+        }
+        // КП5: гарантуємо коректну кінцівку CIL-методу (CLR JIT вимагає ret у кінці потоку)
+        if (curMod->cilCode.empty() || curMod->cilCode.back() != "ret") {
+            if (return_type == "Void") cilCodeGen("ret");
+            else emitCilDefaultReturn(return_type);
         }
         curMod = prevMod; // повертаємо генерацію назад у головний модуль (main)
     }
@@ -330,14 +355,31 @@ void Parser::parseVariableDeclaration() {
     VarSymb* v = sem.findVar(id.lexeme);
     if (v) v->psmName = pName;
 
+    // КП5: реєструємо змінну в CLR (глобальна -> static field, локальна -> .locals)
+    if (v) {
+        if (sem.scopeDepth() == 1 && curMod && curMod->name == "main") {
+            v->storage = VarStorage::Global;
+            v->cilName = registerCilGlobal(id.lexeme, delcared_type);
+        } else {
+            v->storage = VarStorage::Local;
+            v->cilName = registerCilLocal(id.lexeme, delcared_type);
+        }
+    }
+
     if (getSymb().lexeme == "=") {
         parseToken("=", "assign_op");
         postfixCodeGen(pName, "l-val");                       // КП4
+        if (v) emitCilVarAddress(v);                          // КП5
         std::string expr_Type = parseExpression();
         sem.checkAssignType(id.lexeme, expr_Type, id.line);
-        if (delcared_type == "Double" && expr_Type == "Int")  // КП4: Int -> Double
+        if (delcared_type == "Double" && expr_Type == "Int") { // КП4/КП5: Int -> Double
             postfixCodeGen("i2f", "conv");
+            cilCodeGen("conv.r8");
+        }
         postfixCodeGen("=", "assign_op");                     // КП4
+        emitCilStoreIndirect(delcared_type);                  // КП5
+    } else if (v && delcared_type.size() > 2 && delcared_type.front() == '[' && delcared_type.back() == ']') {
+        emitCilDefaultArrayInit(v);                           // КП5: виділення пам'яті масиву [T]
     }
     if (trace) predIndt();
 }
@@ -359,13 +401,28 @@ void Parser::parseConstantDeclaration() {
     VarSymb* v = sem.findVar(id.lexeme);
     if (v) v->psmName = pName;
 
+    // КП5: реєструємо константу в CLR
+    if (v) {
+        if (sem.scopeDepth() == 1 && curMod && curMod->name == "main") {
+            v->storage = VarStorage::Global;
+            v->cilName = registerCilGlobal(id.lexeme, delcared_type);
+        } else {
+            v->storage = VarStorage::Local;
+            v->cilName = registerCilLocal(id.lexeme, delcared_type);
+        }
+    }
+
     parseToken("=", "assign_op");
     postfixCodeGen(pName, "l-val");                           // КП4
+    if (v) emitCilVarAddress(v);                              // КП5
     std::string expr_Type = parseExpression();
     sem.checkAssignType(id.lexeme, expr_Type, id.line);
-    if (delcared_type == "Double" && expr_Type == "Int")      // КП4
+    if (delcared_type == "Double" && expr_Type == "Int") {    // КП4/КП5
         postfixCodeGen("i2f", "conv");
+        cilCodeGen("conv.r8");
+    }
     postfixCodeGen("=", "assign_op");                         // КП4
+    emitCilStoreIndirect(delcared_type);                      // КП5
     if (trace) predIndt();
 }
 // Block = '{' { BlockItem } '}'
@@ -387,6 +444,16 @@ void Parser::parseBlock() {
                 } else {
                     std::string pName = registerPsmVar(p.name, p.type, getSymb().line);
                     v->psmName = pName;
+                }
+                // КП5: прив'язка CIL-імені
+                auto cit = curMod->pendingCilNames.find(p.name);
+                if (cit != curMod->pendingCilNames.end()) {
+                    v->storage = VarStorage::Local;
+                    v->cilName = cit->second;
+                    curMod->pendingCilNames.erase(cit);
+                } else {
+                    v->storage = p.isRef ? VarStorage::RefParam : VarStorage::Param;
+                    v->cilName = p.name;
                 }
             }
         }
@@ -452,12 +519,14 @@ void Parser::parseIfStatement() {
     std::string mElse = createLabel();
     postfixCodeGen(mElse, "label");
     postfixCodeGen("JF", "jf");
+    cilCodeGen("brfalse " + mElse);                           // КП5
 
     parseBlock();
     if (numRow < len_tableOfSymb && getSymb().lexeme == "else") {
         std::string mEnd = createLabel();
         postfixCodeGen(mEnd, "label");
         postfixCodeGen("JMP", "jump");
+        cilCodeGen("br " + mEnd);                             // КП5
         placeLabel(mElse);
 
         parseToken("else", "keyword");
@@ -493,6 +562,7 @@ void Parser::parseWhileStatement() {
     }
     postfixCodeGen(mEnd, "label");
     postfixCodeGen("JF", "jf");
+    cilCodeGen("brfalse " + mEnd);                            // КП5
 
     if (curMod) curMod->loopLabels.push_back({mStart, mEnd});
     parseBlock();
@@ -500,6 +570,7 @@ void Parser::parseWhileStatement() {
 
     postfixCodeGen(mStart, "label");
     postfixCodeGen("JMP", "jump");
+    cilCodeGen("br " + mStart);                               // КП5
     placeLabel(mEnd);
     sem.exit_loop();
     if (trace) predIndt();
@@ -518,16 +589,22 @@ void Parser::parseForStatement() {
     //      mCond : i __forEnd <= mEnd JF  body  mStep : i i 1 + =  mCond JMP  mEnd :
     std::string iName   = registerPsmVar(iter.lexeme, "Int", iter.line);
     std::string endName = registerPsmVar("__forEnd", "Int", iter.line);
+    std::string cilIName   = registerCilLocal(iter.lexeme, "Int");
+    std::string cilEndName = registerCilLocal("__forEnd", "Int");
 
     postfixCodeGen(iName, "l-val");
+    cilCodeGen("ldloca " + cilId(cilIName));
     std::string startType = parseExpression();
     postfixCodeGen("=", "assign_op");
+    cilCodeGen("stind.i4");
 
     parseToken("..", "range_op");
 
     postfixCodeGen(endName, "l-val");
+    cilCodeGen("ldloca " + cilId(cilEndName));
     std::string endType = parseExpression();
     postfixCodeGen("=", "assign_op");
+    cilCodeGen("stind.i4");
 
     if (startType != "Int" || endType != "Int") {
         std::cerr << "[Semantic Error]\nIn line: " << iter.line << ": NonIntegerRange - range bounds must be Int, got "
@@ -546,8 +623,16 @@ void Parser::parseForStatement() {
     postfixCodeGen(mEnd, "label");
     postfixCodeGen("JF", "jf");
 
+    cilCodeGen("ldloc " + cilId(cilIName));
+    cilCodeGen("ldloc " + cilId(cilEndName));
+    cilCodeGen("cgt");
+    cilCodeGen("ldc.i4.0");
+    cilCodeGen("ceq");
+    cilCodeGen("brfalse " + mEnd);
+
     pendingParams.push_back({iter.lexeme, "Int", false});
     if (curMod) curMod->pendingPsmNames[iter.lexeme] = iName;
+    if (curMod) curMod->pendingCilNames[iter.lexeme] = cilIName;
     if (curMod) curMod->loopLabels.push_back({mStep, mEnd});
     parseBlock();
     if (curMod) curMod->loopLabels.pop_back();
@@ -560,11 +645,90 @@ void Parser::parseForStatement() {
     postfixCodeGen("=", "assign_op");
     postfixCodeGen(mCond, "label");
     postfixCodeGen("JMP", "jump");
+
+    cilCodeGen("ldloca " + cilId(cilIName));
+    cilCodeGen("ldloc " + cilId(cilIName));
+    cilCodeGen("ldc.i4 1");
+    cilCodeGen("add");
+    cilCodeGen("stind.i4");
+    cilCodeGen("br " + mCond);
+
     placeLabel(mEnd);
 
     sem.exit_loop();
     if (trace) predIndt();
 }
+// КП5: уніфікований розбір адреси LValue (змінна / поле запису / елемент масиву)
+std::string Parser::parseLValueAddress(const SymbolRow& id, VarSymb* varInfo, bool checkConst,
+                                       bool allowPsmUnsupported, const std::string& psmCtx) {
+    if (!varInfo) {
+        std::cerr << "[Semantic Error]\nIn line: " << id.line << ": Undeclared variable!\nvariable: " << id.lexeme << std::endl;
+        exit(1);
+    }
+    if (checkConst && varInfo->isConst && varInfo->isAssigned) {
+        std::cerr << "[Semantic Error]\nIn line: " << id.line << ": ConstantModification - cannot reassign const variable: " << id.lexeme << std::endl;
+        exit(1);
+    }
+
+    std::string currentType = varInfo->VarType;
+    bool hasSuffix = false;
+    emitCilVarAddress(varInfo);
+
+    while (getSymb().lexeme == "[" || getSymb().lexeme == ".") {
+        hasSuffix = true;
+        if (allowPsmUnsupported) {
+            genUnsupported(psmCtx, id.line); // КП4: попереджає PSM, але не зупиняє КП5
+        }
+        if (getSymb().lexeme == "[") {
+            SymbolRow bracket = getSymb();
+            if (!(currentType.size() > 2 && currentType.front() == '[' && currentType.back() == ']')) {
+                std::cerr << "[Semantic Error]\nIn line: " << bracket.line
+                          << ": NotAnArray - cannot index type: " << currentType << "\n" << std::endl;
+                exit(1);
+            }
+            cilCodeGen("ldind.ref");
+            parseToken("[", "brackets_op");
+            std::string type = parseExpression();
+            if (type != "Int") {
+                std::cerr << "[Semantic Error]\nIn line: " << bracket.line
+                          << ": InvalidIndexType - must be Int, got: " << type << "\n" << std::endl;
+                exit(1);
+            }
+            parseToken("]", "brackets_op");
+
+            std::string elemType = currentType.substr(1, currentType.size() - 2);
+            cilCodeGen("ldelema " + toCilTypeToken(elemType));
+            currentType = elemType;
+        } else {
+            SymbolRow dot = getSymb();
+            parseToken(".", "punct");
+            SymbolRow field = getSymb();
+            parseToken("", "identifier");
+
+            if (!sem.hasRecord(currentType)) {
+                std::cerr << "[Semantic Error]\nIn line: " << dot.line
+                          << ": NotARecord - cannot access field '" << field.lexeme
+                          << "' on type '" << currentType << "'\n" << std::endl;
+                exit(1);
+            }
+            if (!sem.hasRecordField(currentType, field.lexeme)) {
+                std::cerr << "[Semantic Error]\nIn line: " << field.line
+                          << ": NoSuchField - record '" << currentType
+                          << "' does not contain field '" << field.lexeme << "'\n" << std::endl;
+                exit(1);
+            }
+            std::string fieldType = sem.getRecordFieldType(currentType, field.lexeme);
+            cilCodeGen("ldflda " + toCilType(fieldType) + " " + cilId(currentType) + "::" + cilId(field.lexeme));
+            currentType = fieldType;
+        }
+    }
+
+    if (!hasSuffix) {
+        postfixCodeGen(psmName(id.lexeme), "l-val"); // КП4
+    }
+    return currentType;
+}
+
 // read ( & LValue )
 void Parser::parseInputStatement() {
     if (trace) std::cout << nextIndt() << "parseInputStatement():" << std::endl;
@@ -575,28 +739,27 @@ void Parser::parseInputStatement() {
     SymbolRow id = getSymb();
     parseToken("", "identifier");
     VarSymb* v = sem.findVar(id.lexeme);
+
+    std::string varType = parseLValueAddress(id, v, true, true, "read() into array element / record field");
     if (v) v->isAssigned = true;
 
     // КП4: генерація читання з консолі: x l-val INP inp_op [s2i|s2f conv] = assign_op
-    std::string varType = v ? v->VarType : "";
-    postfixCodeGen(psmName(id.lexeme), "l-val");
     postfixCodeGen("INP", "inp_op");
     if (varType == "Int")          postfixCodeGen("s2i", "conv");
     else if (varType == "Double")  postfixCodeGen("s2f", "conv");
     else if (varType != "String")  genUnsupported("read() for type " + varType, id.line);
     postfixCodeGen("=", "assign_op");
 
-    while (getSymb().lexeme == "[" || getSymb().lexeme == ".") {
-        genUnsupported("read() into array element / record field", id.line); // КП4
-        if (getSymb().lexeme == "[") {
-            parseToken("[", "brackets_op");
-            parseExpression();
-            parseToken("]", "brackets_op");
-        } else {
-            parseToken(".", "punct");
-            parseToken("", "identifier");
-        }
+    // КП5: CIL-читання (включно з Bool, полями записів та елементами масивів)
+    if (varType != "Int" && varType != "Double" && varType != "Bool" && varType != "String") {
+        std::cerr << "[Semantic Error]\nIn line: " << id.line
+                  << ": UnsupportedReadType - cannot read scalar input into type: " << varType << "\n" << std::endl;
+        exit(1);
     }
+    cilCodeGen("call string [mscorlib]System.Console::ReadLine()");
+    emitCilReadConvert(varType);
+    emitCilStoreIndirect(varType);
+
     parseToken(")", "brackets_op");
     if (trace) predIndt();
 }
@@ -607,13 +770,17 @@ void Parser::parseOutputStatement() {
     parseToken("print", "keyword");
     parseToken("(", "brackets_op");
     if (getSymb().lexeme != ")") {
-        parseExpression();
+        std::string exprType = parseExpression();
         postfixCodeGen("OUT", "out_op");
+        emitCilPrint(exprType);
         while (getSymb().lexeme == ",") {
             parseToken(",", "punct");
-            parseExpression();
+            exprType = parseExpression();
             postfixCodeGen("OUT", "out_op");
+            emitCilPrint(exprType);
         }
+    } else {
+        cilCodeGen("call void [mscorlib]System.Console::WriteLine()");
     }
     parseToken(")", "brackets_op");
     if (trace) predIndt();
@@ -621,22 +788,35 @@ void Parser::parseOutputStatement() {
 // return [ Expression ]
 void Parser::parseReturnStatement() {
     if (trace) std::cout << nextIndt() << "parseReturnStatement():" << std::endl;
+    SymbolRow retTok = getSymb();
     hasReturn = true;
     parseToken("return", "keyword");
     if (curMod && curMod->name != "main") {
         if (isStartOfExpression(getSymb())) {
-            parseExpression();
+            std::string exprType = parseExpression();
+            if (curMod->nifReturnType == "Double" && exprType == "Int") {
+                postfixCodeGen("i2f", "conv");
+                cilCodeGen("conv.r8");
+            } else if (curMod->nifReturnType != exprType) {
+                std::cerr << "[Semantic Error]\nIn line: " << retTok.line
+                          << ": ReturnTypeMismatch - function '" << curMod->name
+                          << "' expects " << curMod->nifReturnType << ", got " << exprType << "\n" << std::endl;
+                exit(1);
+            }
         }
         postfixCodeGen("RET", "RET");
+        cilCodeGen("ret");
     } else {
         if (isStartOfExpression(getSymb())) {
             parseExpression();
             postfixCodeGen("POP", "stack_op");
+            cilCodeGen("pop");
         }
         if (curMod) {
             if (curMod->exitLabel.empty()) curMod->exitLabel = createLabel();
             postfixCodeGen(curMod->exitLabel, "label");
             postfixCodeGen("JMP", "jump");
+            cilCodeGen("ret");
         }
     }
     if (trace) predIndt();
@@ -650,6 +830,7 @@ void Parser::parseBreakStatement() {
     if (curMod && !curMod->loopLabels.empty()) {
         postfixCodeGen(curMod->loopLabels.back().second, "label");
         postfixCodeGen("JMP", "jump");
+        cilCodeGen("br " + curMod->loopLabels.back().second);
     }
     if (trace) predIndt();
 }
@@ -662,6 +843,7 @@ void Parser::parseContinueStatement() {
     if (curMod && !curMod->loopLabels.empty()) {
         postfixCodeGen(curMod->loopLabels.back().first, "label");
         postfixCodeGen("JMP", "jump");
+        cilCodeGen("br " + curMod->loopLabels.back().first);
     }
     if (trace) predIndt();
 }
@@ -670,49 +852,51 @@ void Parser::parseIdentifierStatement() {
     if (trace) std::cout << nextIndt() << "parseIdentifierStatement():" << std::endl;
     
     SymbolRow id = getSymb();
-
-    VarSymb* varInfo = sem.findVar(id.lexeme);
-    std::string currentType = varInfo ? varInfo->VarType : "";
-
     parseToken("", "identifier");
 
-    // Обробка суфіксів доступу до масиву [expr] або поля .field
-    while (getSymb().lexeme == "[" || getSymb().lexeme == ".") {
-        genUnsupported("array element / record field assignment", id.line);   // КП4
-        if (getSymb().lexeme == "[") {
-            SymbolRow bracket = getSymb();
-            parseToken("[", "brackets_op");
-            std::string type = parseExpression();
-            if(type != "Int"){
-                std::cerr << "[Semantic Error]\nIn line: " << bracket.line << ": InvalidIndexType - must be Int, got: " << type << "\n" << std::endl;
-                exit(1);
-            }
-            parseToken("]", "brackets_op");
-
-            if (currentType.size() > 2 && currentType.front() == '[' && currentType.back() == ']') {
-                currentType = currentType.substr(1, currentType.size() - 2);
-            }
-        } else {
-            SymbolRow dot = getSymb();
-            parseToken(".", "punct");
-            SymbolRow field = getSymb();
-            parseToken("", "identifier");
-
-            if (sem.hasRecord(currentType)) {
-                if (!sem.hasRecordField(currentType, field.lexeme)) {
-                    std::cerr << "[Semantic Error]\nIn line: " << field.line 
-                              << ": NoSuchField - record '" << currentType 
-                              << "' does not contain field '" << field.lexeme << "'\n" << std::endl;
-                    exit(1);
-                }
-                currentType = sem.getRecordFieldType(currentType, field.lexeme);
-            }
+    if (getSymb().lexeme == "(") {
+        SymbolRow paren = getSymb();
+        FuncSymb* fn = sem.findFunc(id.lexeme);
+        if (!fn) {
+            std::cerr << "[Semantic Error]\nIn line: " << id.line
+                      << ": UndeclaredFunction - function '" << id.lexeme << "' is not declared\n" << std::endl;
+            exit(1);
         }
+
+        parseToken("(", "brackets_op");
+        int argCount = 0;
+        if (getSymb().lexeme != ")") {
+            argCount = parseArguments(fn);
+        }
+        parseToken(")", "brackets_op");
+
+        if (argCount != static_cast<int>(fn->params.size())) {
+            std::cerr << "[Semantic Error]\nIn line: " << paren.line
+                      << ": ArgumentCountMismatch - function '" << fn->name
+                      << "' expects " << fn->params.size()
+                      << " arguments, got " << argCount << "\n" << std::endl;
+            exit(1);
+        }
+
+        // КП4 / КП5: генерація виклику функції
+        postfixCodeGen(id.lexeme, "CALL");
+        if (curMod) curMod->calledFuncs.insert(id.lexeme);
+        if (fn->returnType != "Void") {
+            postfixCodeGen("POP", "stack_op");
+        }
+        emitCilCall(fn);
+        if (fn->returnType != "Void") {
+            cilCodeGen("pop");
+        }
+        if (trace) predIndt();
+        return;
     }
+
+    VarSymb* varInfo = sem.findVar(id.lexeme);
+    std::string currentType = parseLValueAddress(id, varInfo, true, true, "array element / record field assignment");
 
     if (getSymb().lexeme == "=") {
         parseToken("=", "assign_op");
-        postfixCodeGen(psmName(id.lexeme), "l-val");          // КП4
         std::string expr_Type = parseExpression();
         if (currentType != "" && currentType != (varInfo ? varInfo->VarType : "")) {
             bool all_good = (currentType == expr_Type) || (currentType == "Double" && expr_Type == "Int");
@@ -725,36 +909,12 @@ void Parser::parseIdentifierStatement() {
         } else {
             sem.checkAssignType(id.lexeme, expr_Type, id.line);
         }
-        if (currentType == "Double" && expr_Type == "Int")    // КП4: Int -> Double
+        if (currentType == "Double" && expr_Type == "Int") {    // КП4/КП5: Int -> Double
             postfixCodeGen("i2f", "conv");
+            cilCodeGen("conv.r8");
+        }
         postfixCodeGen("=", "assign_op");                     // КП4
-    } else if (getSymb().lexeme == "(") {
-        SymbolRow paren = getSymb();
-
-        parseToken("(", "brackets_op");
-        int argCount = 0;
-        if (getSymb().lexeme != ")") {
-            argCount = parseArguments();
-        }
-        parseToken(")", "brackets_op");
-
-        FuncSymb* fn = sem.findFunc(id.lexeme);
-        if (fn) {
-            if (argCount != fn->params.size()) {
-                std::cerr << "[Semantic Error]\nIn line: " << paren.line 
-                          << ": ArgumentCountMismatch - function '" << fn->name 
-                          << "' expects " << fn->params.size() 
-                          << " arguments, got " << argCount << "\n" << std::endl;
-                exit(1);
-            }
-        }
-
-        // КП4: генерація виклику функції
-        postfixCodeGen(id.lexeme, "CALL");
-        if (curMod) curMod->calledFuncs.insert(id.lexeme);
-        if (fn && fn->returnType != "Void") {
-            postfixCodeGen("POP", "stack_op");
-        }
+        emitCilStoreIndirect(currentType);                    // КП5
     } else {
         failParse("unexpected token after identifier", "'=' (appropriation) або '(' (function call)");
     }
@@ -776,9 +936,10 @@ std::string Parser::parseLogicalOrExpr() {
     while (getSymb().lexeme == "||") {
         SymbolRow op = getSymb();
         size_t lEnd = curMod ? curMod->postfixCode.size() : 0;
+        size_t lEndCil = curMod ? curMod->cilCode.size() : 0;
         parseToken("||", "logical_op");
         std::string rType = parseLogicalAndExpr();
-        type = genBinaryOp(type, op.lexeme, rType, lEnd, op.line);
+        type = genBinaryOp(type, op.lexeme, rType, lEnd, lEndCil, op.line);
     }
     if (trace) predIndt();
     return type;
@@ -791,9 +952,10 @@ std::string Parser::parseLogicalAndExpr() {
     while (getSymb().lexeme == "&&") {
         SymbolRow op = getSymb();
         size_t lEnd = curMod ? curMod->postfixCode.size() : 0;
+        size_t lEndCil = curMod ? curMod->cilCode.size() : 0;
         parseToken("&&", "logical_op");
         std::string rType = parseEqualityExpr();
-        type = genBinaryOp(type, op.lexeme, rType, lEnd, op.line);
+        type = genBinaryOp(type, op.lexeme, rType, lEnd, lEndCil, op.line);
     }
     if (trace) predIndt();
     return type;
@@ -806,9 +968,10 @@ std::string Parser::parseEqualityExpr() {
     while (getSymb().lexeme == "==" || getSymb().lexeme == "!=") {
         SymbolRow op = getSymb();
         size_t lEnd = curMod ? curMod->postfixCode.size() : 0;
+        size_t lEndCil = curMod ? curMod->cilCode.size() : 0;
         parseToken(op.lexeme, "rel_op");
         std::string rType = parseRelationalExpr();
-        type = genBinaryOp(type, op.lexeme, rType, lEnd, op.line);
+        type = genBinaryOp(type, op.lexeme, rType, lEnd, lEndCil, op.line);
     }
     if (trace) predIndt();
     return type;
@@ -822,9 +985,10 @@ std::string Parser::parseRelationalExpr() {
            getSymb().lexeme == ">" || getSymb().lexeme == ">=") {
         SymbolRow op = getSymb();
         size_t lEnd = curMod ? curMod->postfixCode.size() : 0;
+        size_t lEndCil = curMod ? curMod->cilCode.size() : 0;
         parseToken(op.lexeme, "rel_op");
         std::string rType = parseAddExpr();
-        type = genBinaryOp(type, op.lexeme, rType, lEnd, op.line);
+        type = genBinaryOp(type, op.lexeme, rType, lEnd, lEndCil, op.line);
     }
     if (trace) predIndt();
     return type;
@@ -837,9 +1001,10 @@ std::string Parser::parseAddExpr() {
     while (getSymb().lexeme == "+" || getSymb().lexeme == "-") {
         SymbolRow op = getSymb();
         size_t lEnd = curMod ? curMod->postfixCode.size() : 0;
+        size_t lEndCil = curMod ? curMod->cilCode.size() : 0;
         parseToken(op.lexeme, "add_op");
         std::string rType = parseMultExpr();
-        type = genBinaryOp(type, op.lexeme, rType, lEnd, op.line);
+        type = genBinaryOp(type, op.lexeme, rType, lEnd, lEndCil, op.line);
     }
     if (trace) predIndt();
     return type;
@@ -852,9 +1017,10 @@ std::string Parser::parseMultExpr() {
     while (getSymb().lexeme == "*" || getSymb().lexeme == "/" || getSymb().lexeme == "%") {
         SymbolRow op = getSymb();
         size_t lEnd = curMod ? curMod->postfixCode.size() : 0;
+        size_t lEndCil = curMod ? curMod->cilCode.size() : 0;
         parseToken(op.lexeme, "mult_op");
         std::string rType = parsePowerExpr();
-        type = genBinaryOp(type, op.lexeme, rType, lEnd, op.line);
+        type = genBinaryOp(type, op.lexeme, rType, lEnd, lEndCil, op.line);
     }
     if (trace) predIndt();
     return type;
@@ -867,9 +1033,10 @@ std::string Parser::parsePowerExpr() {
     if (getSymb().lexeme == "**") {
         SymbolRow op = getSymb();
         size_t lEnd = curMod ? curMod->postfixCode.size() : 0;
+        size_t lEndCil = curMod ? curMod->cilCode.size() : 0;
         parseToken("**", "exp_op");
         std::string rType = parsePowerExpr();
-        type = genBinaryOp(type, op.lexeme, rType, lEnd, op.line);
+        type = genBinaryOp(type, op.lexeme, rType, lEnd, lEndCil, op.line);
     }
     if (trace) predIndt();
     return type;
@@ -885,11 +1052,16 @@ std::string Parser::parseUnaryExpr() {
     if (s.lexeme == "+" || s.lexeme == "-") {
         parseToken(s.lexeme, "add_op");
         type = parseUnaryExpr();
-        if (s.lexeme == "-") postfixCodeGen("NEG", "math_op");   // КП4
+        if (s.lexeme == "-") {
+            postfixCodeGen("NEG", "math_op");   // КП4
+            cilCodeGen("neg");                    // КП5
+        }
     } else if (s.lexeme == "!") {
         parseToken("!", "logical_op");
         type = parseUnaryExpr();
-        postfixCodeGen("NOT", "bool_op");                         // КП4
+        postfixCodeGen("NOT", "bool_op");         // КП4
+        cilCodeGen("ldc.i4.0");                   // КП5
+        cilCodeGen("ceq");
     } else {
         type = parsePostfixExpr();
     }
@@ -907,28 +1079,38 @@ std::string Parser::parsePostfixExpr() {
     while (true) {
         if (getSymb().lexeme == "(") {
             SymbolRow paren = getSymb();
+            FuncSymb* fn = sem.findFunc(fnRow.lexeme);
+            if (!fn) {
+                std::cerr << "[Semantic Error]\nIn line: " << fnRow.line
+                          << ": UndeclaredFunction - function '" << fnRow.lexeme << "' is not declared\n" << std::endl;
+                exit(1);
+            }
             parseToken("(", "brackets_op");
             int argCount = 0;
             if (getSymb().lexeme != ")") {
-                argCount = parseArguments();
+                argCount = parseArguments(fn);
             }
             parseToken(")", "brackets_op");
-            FuncSymb* fn = sem.findFunc(fnRow.lexeme);
-            if (fn) {
-                if (argCount != fn->params.size()) {
-                    std::cerr << "[Semantic Error]\nIn line: " << paren.line 
-                              << ": ArgumentCountMismatch - function '" << fn->name 
-                              << "' expects " << fn->params.size() 
-                              << " arguments, got " << argCount << "\n" << std::endl;
-                    exit(1);
-                }
+            if (argCount != static_cast<int>(fn->params.size())) {
+                std::cerr << "[Semantic Error]\nIn line: " << paren.line 
+                          << ": ArgumentCountMismatch - function '" << fn->name 
+                          << "' expects " << fn->params.size() 
+                          << " arguments, got " << argCount << "\n" << std::endl;
+                exit(1);
             }
-            // КП4: виклик функції у виразі (результат залишається на стеку)
+            // КП4 / КП5: виклик функції у виразі (результат залишається на стеку)
             postfixCodeGen(fnRow.lexeme, "CALL");
             if (curMod) curMod->calledFuncs.insert(fnRow.lexeme);
+            emitCilCall(fn);
+            type = fn->returnType;
         } else if (getSymb().lexeme == "[") {
             SymbolRow bracket = getSymb();
             genUnsupported("array element access", bracket.line);  // КП4
+            if (!(type.size() > 2 && type.front() == '[' && type.back() == ']')) {
+                std::cerr << "[Semantic Error]\nIn line: " << bracket.line
+                          << ": NotAnArray - cannot index type: " << type << "\n" << std::endl;
+                exit(1);
+            }
             parseToken("[", "brackets_op");
             std::string idxType = parseExpression();
             if (idxType != "Int") {
@@ -937,24 +1119,30 @@ std::string Parser::parsePostfixExpr() {
                 exit(1);
             }
             parseToken("]", "brackets_op");
-            if (type.size() > 2 && type.front() == '[' && type.back() == ']') {
-                type = type.substr(1, type.size() - 2);
-            }
+            std::string elemType = type.substr(1, type.size() - 2);
+            emitCilArrayLoad(elemType);                            // КП5
+            type = elemType;
         } else if (getSymb().lexeme == ".") {
             SymbolRow dot = getSymb();
             genUnsupported("record field access", dot.line);       // КП4
             parseToken(".", "punct");
             SymbolRow field = getSymb();
             parseToken("", "identifier");
-            if (sem.hasRecord(type)) {
-                if (!sem.hasRecordField(type, field.lexeme)) {
-                    std::cerr << "[Semantic Error]\nIn line: " << field.line 
-                              << ": NoSuchField - record '" << type 
-                              << "' does not contain field '" << field.lexeme << "'\n" << std::endl;
-                    exit(1);
-                }
-                type = sem.getRecordFieldType(type, field.lexeme);
+            if (!sem.hasRecord(type)) {
+                std::cerr << "[Semantic Error]\nIn line: " << dot.line
+                          << ": NotARecord - cannot access field '" << field.lexeme
+                          << "' on type '" << type << "'\n" << std::endl;
+                exit(1);
             }
+            if (!sem.hasRecordField(type, field.lexeme)) {
+                std::cerr << "[Semantic Error]\nIn line: " << field.line 
+                          << ": NoSuchField - record '" << type 
+                          << "' does not contain field '" << field.lexeme << "'\n" << std::endl;
+                exit(1);
+            }
+            std::string fieldType = sem.getRecordFieldType(type, field.lexeme);
+            cilCodeGen("ldfld " + toCilType(fieldType) + " " + cilId(type) + "::" + cilId(field.lexeme)); // КП5
+            type = fieldType;
         } else {
             break;
         }
@@ -977,31 +1165,37 @@ std::string Parser::parsePrimaryExpr() {
         std::string clean = s.lexeme;                                 // КП4: 1_000 -> 1000
         clean.erase(std::remove(clean.begin(), clean.end(), '_'), clean.end());
         postfixCodeGen(clean, "int");
+        cilCodeGen("ldc.i4 " + clean);                                // КП5
     } else if (s.token == "unsigned_double"){
         returned_value = "Double";
         parseToken(s.lexeme, s.token);
         std::string clean = s.lexeme;                                 // КП4
         clean.erase(std::remove(clean.begin(), clean.end(), '_'), clean.end());
         postfixCodeGen(clean, "float");
+        cilCodeGen("ldc.r8 " + clean);                                // КП5
     } else if (s.token == "bool_const"){
         returned_value = "Bool";
         parseToken(s.lexeme, s.token);
         postfixCodeGen(s.lexeme, "bool");                             // КП4
+        cilCodeGen(s.lexeme == "true" ? "ldc.i4.1" : "ldc.i4.0");     // КП5
     } else if(s.token == "string_const"){
         returned_value = "String";
         parseToken(s.lexeme, s.token);
         std::string str = s.lexeme;                                   // КП4: PSM вимагає "..."
         if (str.size() < 2 || str.front() != '"' || str.back() != '"') str = "\"" + str + "\"";
         postfixCodeGen(str, "string");
+        cilCodeGen("ldstr " + str);                                   // КП5
     } else if (s.token == "identifier") {
         FuncSymb* fn = sem.findFunc(s.lexeme);
-        if (fn) {
+        if (fn && numRow + 1 < len_tableOfSymb && tableOfSymb[numRow + 1].lexeme == "(") {
             returned_value = fn->returnType;
             parseToken("", "identifier");
         } else {
             returned_value = sem.useVar(s.lexeme, s.line);
+            VarSymb* v = sem.findVar(s.lexeme);
             parseToken("", "identifier");
             postfixCodeGen(psmName(s.lexeme), "r-val");               // КП4
+            if (v) emitCilVarLoad(v);                                 // КП5
         }
     } else if (s.lexeme == "(") {
         parseToken("(", "brackets_op");
@@ -1015,24 +1209,26 @@ std::string Parser::parsePrimaryExpr() {
     return returned_value;
 }
 // Arguments = Argument { ',' Argument }
-int Parser::parseArguments() {
+int Parser::parseArguments(const FuncSymb* fn) {
     if (trace) std::cout << nextIndt() << "parseArguments():" << std::endl;
-    int count = 1;
-    parseArgument();
+    int idx = 0;
+    const FuncParam* p0 = (fn && idx < static_cast<int>(fn->params.size())) ? &fn->params[idx] : nullptr;
+    parseArgument(p0, idx);
+    idx++;
     while (getSymb().lexeme == ",") {
         parseToken(",", "punct");
-        parseArgument();
-        count++;
+        const FuncParam* pk = (fn && idx < static_cast<int>(fn->params.size())) ? &fn->params[idx] : nullptr;
+        parseArgument(pk, idx);
+        idx++;
     }
     if (trace) predIndt();
 
-    return count;
+    return idx;
 }
 
 // Argument = [ '&' ] Expression
-void Parser::parseArgument() {
+void Parser::parseArgument(const FuncParam* expectedParam, int argIdx) {
     if (trace) std::cout << nextIndt() << "parseArgument():" << std::endl;
-    SymbolRow s = getSymb();
     if (getSymb().lexeme == "&") {
         SymbolRow amp = getSymb();
         parseToken("&", "ref_op");
@@ -1044,8 +1240,45 @@ void Parser::parseArgument() {
             exit(1);
         }
         genUnsupported("pass-by-reference argument '&'", amp.line); // КП4
+        if (expectedParam && !expectedParam->isRef) {
+            std::cerr << "[Semantic Error]\nIn line: " << amp.line
+                      << ": UnexpectedRefArgument - parameter #" << (argIdx + 1)
+                      << " ('" << expectedParam->name << "') is not declared as 'ref'\n" << std::endl;
+            exit(1);
+        }
+
+        parseToken("", "identifier");
+        VarSymb* v = sem.findVar(next.lexeme);
+        std::string argType = parseLValueAddress(next, v, true, false, "");
+        if (v) v->isAssigned = true;
+
+        if (expectedParam && argType != expectedParam->type) {
+            std::cerr << "[Semantic Error]\nIn line: " << amp.line
+                      << ": RefTypeMismatch - ref parameter '" << expectedParam->name
+                      << "' expects exact type " << expectedParam->type << ", got " << argType << "\n" << std::endl;
+            exit(1);
+        }
+    } else {
+        SymbolRow argTok = getSymb();
+        if (expectedParam && expectedParam->isRef) {
+            std::cerr << "[Semantic Error]\nIn line: " << argTok.line
+                      << ": MissingRefArgument - parameter '" << expectedParam->name
+                      << "' requires '&' pass-by-reference argument\n" << std::endl;
+            exit(1);
+        }
+        std::string argType = parseExpression();
+        if (expectedParam) {
+            if (expectedParam->type == "Double" && argType == "Int") {
+                postfixCodeGen("i2f", "conv");
+                cilCodeGen("conv.r8");
+            } else if (expectedParam->type != argType) {
+                std::cerr << "[Semantic Error]\nIn line: " << argTok.line
+                          << ": ArgumentTypeMismatch - parameter '" << expectedParam->name
+                          << "' expects " << expectedParam->type << ", got " << argType << "\n" << std::endl;
+                exit(1);
+            }
+        }
     }
-    parseExpression();
     if (trace) predIndt();
 }
 
@@ -1111,12 +1344,13 @@ std::string Parser::createLabel() {
 void Parser::setValLabel(const std::string& label) {
     if (curMod) curMod->tableOfLabels[label] = static_cast<int>(curMod->postfixCode.size());
 }
-// 4. Поставити мітку у код: m label : colon
+// 4. Поставити мітку у код: m label : colon (PSM) та m: (CIL)
 void Parser::placeLabel(const std::string& label) {
     if (!curMod) return;
     setValLabel(label);
     postfixCodeGen(label, "label");
     postfixCodeGen(":", "colon");
+    cilCodeGen(label + ":");
 }
 // 5. Відповідність типів Nif -> PSM v0.3
 std::string Parser::toPsmType(const std::string& nifType, int line) {
@@ -1132,6 +1366,7 @@ std::string Parser::toPsmType(const std::string& nifType, int line) {
 std::string Parser::registerPsmVar(const std::string& name, const std::string& nifType, int line) {
     if (!curMod) return name;
     std::string type = toPsmType(nifType, line);
+    if (type.empty()) return name;
     std::string candidate = name;
     int k = 0;
     while (curMod->psmVarTypes.count(candidate)) {
@@ -1147,59 +1382,113 @@ std::string Parser::psmName(const std::string& name) {
     if (v && !v->psmName.empty()) return v->psmName;
     return name;
 }
-// 8. Конструкція, не підтримувана PSM
+// 8. Конструкція, не підтримувана PSM (позначає PSM як недоступний для цієї програми, але дозволяє КП5 CIL завершитись)
 void Parser::genUnsupported(const std::string& what, int line) {
-    std::cerr << "[CodeGen Error]\nIn line: " << line << ": " << what
-              << " is not supported by postfix translation (PSM v0.3)\n" << std::endl;
-    exit(1);
+    if (psmSupported) {
+        psmSupported = false;
+        psmUnsupportedMsg = "[CodeGen Error]\nIn line: " + std::to_string(line) + ": " + what +
+                            " is not supported by postfix translation (PSM v0.3)\n";
+    }
 }
 // 9. Вставити i2f одразу після лівого операнда (позиція lEnd)
 void Parser::genIntToDoubleAt(size_t pos) {
     if (!curMod) return;
     curMod->postfixCode.insert(curMod->postfixCode.begin() + pos, {"i2f", "conv"});
 }
-// 10. Семантична перевірка + генерація бінарного оператора з урахуванням PSM v0.3
+// 10. Семантична перевірка + генерація бінарного оператора (КП4 PSM v0.3 + КП5 CIL)
 std::string Parser::genBinaryOp(const std::string& lType, const std::string& op,
-                                const std::string& rType, size_t lEnd, int line) {
+                                const std::string& rType, size_t lEnd, size_t lEndCil, int line) {
     std::string resType = checkBinaryOp(lType, op, rType, line);
     if (!curMod) return resType;
     bool lNum = (lType == "Int" || lType == "Double");
     bool rNum = (rType == "Int" || rType == "Double");
     bool isRel = (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=");
-    // Логічні операції
-    if (op == "&&") { postfixCodeGen("AND", "bool_op"); return resType; }
-    if (op == "||") { postfixCodeGen("OR",  "bool_op"); return resType; }
-    // Конкатенація рядків
-    if (op == "+" && lType == "String") { postfixCodeGen("CAT", "cat_op"); return resType; }
-    // PSM: rel_op не підтримує рядки
-    if (isRel && (lType == "String" || rType == "String")) {
+
+    // --- КП4: ПОЛІЗ для PSM v0.3 ---
+    if (op == "&&") { postfixCodeGen("AND", "bool_op"); }
+    else if (op == "||") { postfixCodeGen("OR",  "bool_op"); }
+    else if (op == "+" && lType == "String") { postfixCodeGen("CAT", "cat_op"); }
+    else if (isRel && (lType == "String" || rType == "String")) {
         genUnsupported("string comparison '" + op + "'", line);
-    }
-    // Степінь: PSM вимагає float для ^
-    if (op == "**") {
+    } else if (op == "**") {
         if (rType == "Int") postfixCodeGen("i2f", "conv");
         if (lType == "Int") genIntToDoubleAt(lEnd);
         postfixCodeGen("^", "pow_op");
         if (resType == "Int") postfixCodeGen("f2i", "conv");
-        return resType;
+    } else {
+        if (lNum && rNum && lType != rType) {
+            if (lType == "Int") genIntToDoubleAt(lEnd);
+            else                postfixCodeGen("i2f", "conv");
+        }
+        if (isRel) {
+            postfixCodeGen(op, "rel_op");
+        } else {
+            postfixCodeGen(op, "math_op");
+            if (op == "/" && resType == "Int") postfixCodeGen("f2i", "conv");
+        }
     }
-    // Змішані Int/Double -> приводимо Int до float
-    if (lNum && rNum && lType != rType) {
-        if (lType == "Int") genIntToDoubleAt(lEnd);
-        else                postfixCodeGen("i2f", "conv");
+
+    // --- КП5: CIL для .NET CLR (повна підтримка без обмежень PSM) ---
+    if (op == "&&") {
+        cilCodeGen("and");
+    } else if (op == "||") {
+        cilCodeGen("or");
+    } else if (op == "+" && lType == "String") {
+        cilCodeGen("call string [mscorlib]System.String::Concat(string, string)");
+    } else if (isRel && lType == "String" && rType == "String") {
+        if (op == "==") {
+            cilCodeGen("call bool [mscorlib]System.String::op_Equality(string, string)");
+        } else if (op == "!=") {
+            cilCodeGen("call bool [mscorlib]System.String::op_Inequality(string, string)");
+        } else {
+            cilCodeGen("call int32 [mscorlib]System.String::CompareOrdinal(string, string)");
+            cilCodeGen("ldc.i4.0");
+            if (op == "<")       { cilCodeGen("clt"); }
+            else if (op == ">")  { cilCodeGen("cgt"); }
+            else if (op == "<=") { cilCodeGen("cgt"); cilCodeGen("ldc.i4.0"); cilCodeGen("ceq"); }
+            else if (op == ">=") { cilCodeGen("clt"); cilCodeGen("ldc.i4.0"); cilCodeGen("ceq"); }
+        }
+    } else if (isRel && sem.hasRecord(lType) && lType == rType) {
+        cilCodeGen("box " + toCilTypeToken(rType));
+        cilInsertAt(lEndCil, "box " + toCilTypeToken(lType));
+        cilCodeGen("call bool [mscorlib]System.Object::Equals(object, object)");
+        if (op == "!=") {
+            cilCodeGen("ldc.i4.0");
+            cilCodeGen("ceq");
+        }
+    } else if (op == "**") {
+        if (rType == "Int") cilCodeGen("conv.r8");
+        if (lType == "Int") cilInsertAt(lEndCil, "conv.r8");
+        cilCodeGen("call float64 [mscorlib]System.Math::Pow(float64, float64)");
+        if (resType == "Int") cilCodeGen("conv.i4");
+    } else {
+        if (lNum && rNum && lType != rType) {
+            if (lType == "Int") cilInsertAt(lEndCil, "conv.r8");
+            else                cilCodeGen("conv.r8");
+        }
+        if (isRel) {
+            if (op == "==")      { cilCodeGen("ceq"); }
+            else if (op == "!=") { cilCodeGen("ceq"); cilCodeGen("ldc.i4.0"); cilCodeGen("ceq"); }
+            else if (op == "<")  { cilCodeGen("clt"); }
+            else if (op == ">")  { cilCodeGen("cgt"); }
+            else if (op == "<=") { cilCodeGen("cgt"); cilCodeGen("ldc.i4.0"); cilCodeGen("ceq"); }
+            else if (op == ">=") { cilCodeGen("clt"); cilCodeGen("ldc.i4.0"); cilCodeGen("ceq"); }
+        } else {
+            if (op == "+")      cilCodeGen("add");
+            else if (op == "-") cilCodeGen("sub");
+            else if (op == "*") cilCodeGen("mul");
+            else if (op == "/") cilCodeGen("div");
+            else if (op == "%") cilCodeGen("rem");
+        }
     }
-    if (isRel) {
-        postfixCodeGen(op, "rel_op");
-        return resType;
-    }
-    // Арифметичні операції + - * / %
-    postfixCodeGen(op, "math_op");
-    // У PSM int / int дає float, а в Nif Int / Int = Int -> додаємо f2i
-    if (op == "/" && resType == "Int") postfixCodeGen("f2i", "conv");
     return resType;
 }
 // 11. Вивести таблиці та ПОЛІЗ усіх модулів у консоль
 void Parser::printPostfixCode() {
+    if (!psmSupported) {
+        std::cerr << "\n[PSM v0.3] Пропущено генерацію .postfix: " << psmUnsupportedMsg << std::endl;
+        return;
+    }
     std::cout << "\n========== КП4: Трансляція у ПОЛІЗ ==========\n";
     for (const auto& m : modules) {
         const CodeModule& mod = m.second;
@@ -1273,6 +1562,9 @@ void Parser::saveModule(const CodeModule& mod, const std::string& filePath, cons
 }
 // 13. Зберегти всі модулі програми (main -> <base>.postfix, функції -> <base>$<func>.postfix)
 bool Parser::savePostfixCode(const std::string& fileName) {
+    if (!psmSupported) {
+        return false;
+    }
     std::string baseName = fileName;
     size_t dotPos = baseName.rfind(".postfix");
     if (dotPos != std::string::npos) {
@@ -1289,5 +1581,426 @@ bool Parser::savePostfixCode(const std::string& fileName) {
         saveModule(pair.second, fnFileName, baseName);
         std::cout << "Module saved: " << fnFileName << "\n";
     }
+    return true;
+}
+
+// =========================================================================
+// КП5: Методи генерації та збереження CIL (.il) для .NET CLR
+// =========================================================================
+
+std::string Parser::cilId(const std::string& name) const {
+    static const std::set<std::string> reserved = {
+        "add", "sub", "mul", "div", "rem", "neg", "not", "and", "or", "xor",
+        "shl", "shr", "ceq", "cgt", "clt", "pop", "dup", "nop", "ret", "br",
+        "brfalse", "brtrue", "call", "callvirt", "newobj", "newarr", "box", "unbox",
+        "ldc", "ldloc", "ldloca", "stloc", "ldarg", "ldarga", "starg",
+        "ldfld", "ldflda", "stfld", "ldsfld", "ldsflda", "stsfld",
+        "ldstr", "ldnull", "ldind", "stind", "ldelem", "ldelema", "stelem",
+        "ldobj", "stobj", "initobj", "conv", "castclass", "isinst", "throw",
+        "int", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
+        "float", "float32", "float64", "bool", "char", "string", "object", "void",
+        "true", "false", "null", "class", "valuetype", "method", "field", "locals",
+        "init", "static", "private", "public", "assembly", "family", "hidebysig",
+        "cil", "managed", "entrypoint", "maxstack", "extends", "implements",
+        "module", "extern", "ver", "hash", "algorithm", "auto", "ansi", "sealed",
+        "sequential", "beforefieldinit", "instance", "specialname", "rtspecialname",
+        "ref", "out", "in", "opt", "value", "error", "flag", "flags", "data",
+        "size", "line", "file", "text", "type", "to", "at", "as", "is", "by",
+        "filter", "handler", "try", "catch", "finally", "fault", "end", "default",
+        "pinned", "volatile", "unaligned", "tail", "constrained", "readonly"
+    };
+    bool needsQuotes = reserved.count(name) > 0 || name.empty() || (name[0] >= '0' && name[0] <= '9');
+    if (!needsQuotes) {
+        for (char c : name) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+                needsQuotes = true;
+                break;
+            }
+        }
+    }
+    if (needsQuotes) {
+        return "'" + name + "'";
+    }
+    return name;
+}
+
+std::string Parser::toCilType(const std::string& nifType) const {
+    if (nifType == "Int")    return "int32";
+    if (nifType == "Double") return "float64";
+    if (nifType == "Bool")   return "bool";
+    if (nifType == "String") return "string";
+    if (nifType == "Void")   return "void";
+    if (nifType.size() > 2 && nifType.front() == '[' && nifType.back() == ']') {
+        return toCilType(nifType.substr(1, nifType.size() - 2)) + "[]";
+    }
+    if (sem.hasRecord(nifType)) {
+        return "valuetype " + cilId(nifType);
+    }
+    return "object";
+}
+
+std::string Parser::toCilTypeToken(const std::string& nifType) const {
+    if (nifType == "Int")    return "[mscorlib]System.Int32";
+    if (nifType == "Double") return "[mscorlib]System.Double";
+    if (nifType == "Bool")   return "[mscorlib]System.Boolean";
+    if (nifType == "String") return "[mscorlib]System.String";
+    if (nifType.size() > 2 && nifType.front() == '[' && nifType.back() == ']') {
+        return toCilType(nifType);
+    }
+    if (sem.hasRecord(nifType)) {
+        return cilId(nifType);
+    }
+    return "[mscorlib]System.Object";
+}
+
+std::string Parser::toCilParamType(const FuncParam& p) const {
+    std::string t = toCilType(p.type);
+    if (p.isRef) t += "&";
+    return t;
+}
+
+std::string Parser::registerCilLocal(const std::string& name, const std::string& nifType) {
+    if (!curMod) return name;
+    std::string candidate = name;
+    int k = 0;
+    while (curMod->cilUsedNames.count(candidate)) {
+        candidate = name + "_" + std::to_string(++k);
+    }
+    curMod->cilUsedNames.insert(candidate);
+    curMod->cilLocals.push_back({candidate, toCilType(nifType)});
+    return candidate;
+}
+
+std::string Parser::registerCilGlobal(const std::string& name, const std::string& nifType) {
+    std::string candidate = name;
+    int k = 0;
+    while (cilGlobalNames.count(candidate)) {
+        candidate = name + "_" + std::to_string(++k);
+    }
+    cilGlobalNames.insert(candidate);
+    cilGlobals.push_back({candidate, nifType, toCilType(nifType)});
+    return candidate;
+}
+
+void Parser::cilCodeGen(const std::string& instr) {
+    if (curMod) curMod->cilCode.push_back(instr);
+}
+
+void Parser::cilInsertAt(size_t pos, const std::string& instr) {
+    if (!curMod) return;
+    curMod->cilCode.insert(curMod->cilCode.begin() + pos, instr);
+}
+
+void Parser::emitCilVarAddress(const VarSymb* v) {
+    if (!v) return;
+    if (v->storage == VarStorage::Global) {
+        cilCodeGen("ldsflda " + toCilType(v->VarType) + " Program::" + cilId(v->cilName));
+    } else if (v->storage == VarStorage::Local) {
+        cilCodeGen("ldloca " + cilId(v->cilName));
+    } else if (v->storage == VarStorage::Param) {
+        cilCodeGen("ldarga " + cilId(v->cilName));
+    } else {
+        cilCodeGen("ldarg " + cilId(v->cilName));
+    }
+}
+
+void Parser::emitCilVarLoad(const VarSymb* v) {
+    if (!v) return;
+    if (v->storage == VarStorage::Global) {
+        cilCodeGen("ldsfld " + toCilType(v->VarType) + " Program::" + cilId(v->cilName));
+    } else if (v->storage == VarStorage::Local) {
+        cilCodeGen("ldloc " + cilId(v->cilName));
+    } else if (v->storage == VarStorage::Param) {
+        cilCodeGen("ldarg " + cilId(v->cilName));
+    } else {
+        cilCodeGen("ldarg " + cilId(v->cilName));
+        emitCilLoadIndirect(v->VarType);
+    }
+}
+
+void Parser::emitCilLoadIndirect(const std::string& nifType) {
+    if (nifType == "Int")         cilCodeGen("ldind.i4");
+    else if (nifType == "Double") cilCodeGen("ldind.r8");
+    else if (nifType == "Bool")   cilCodeGen("ldind.u1");
+    else if (nifType == "String" || (nifType.size() > 2 && nifType.front() == '['))
+        cilCodeGen("ldind.ref");
+    else if (sem.hasRecord(nifType))
+        cilCodeGen("ldobj " + toCilTypeToken(nifType));
+    else
+        cilCodeGen("ldind.ref");
+}
+
+void Parser::emitCilStoreIndirect(const std::string& nifType) {
+    if (nifType == "Int")         cilCodeGen("stind.i4");
+    else if (nifType == "Double") cilCodeGen("stind.r8");
+    else if (nifType == "Bool")   cilCodeGen("stind.i1");
+    else if (nifType == "String" || (nifType.size() > 2 && nifType.front() == '['))
+        cilCodeGen("stind.ref");
+    else if (sem.hasRecord(nifType))
+        cilCodeGen("stobj " + toCilTypeToken(nifType));
+    else
+        cilCodeGen("stind.ref");
+}
+
+void Parser::emitCilArrayLoad(const std::string& elemType) {
+    if (elemType == "Int")         cilCodeGen("ldelem.i4");
+    else if (elemType == "Double") cilCodeGen("ldelem.r8");
+    else if (elemType == "Bool")   cilCodeGen("ldelem.u1");
+    else if (elemType == "String" || (elemType.size() > 2 && elemType.front() == '['))
+        cilCodeGen("ldelem.ref");
+    else if (sem.hasRecord(elemType))
+        cilCodeGen("ldelem " + toCilTypeToken(elemType));
+    else
+        cilCodeGen("ldelem.ref");
+}
+
+void Parser::emitCilDefaultArrayInit(const VarSymb* v) {
+    if (!v) return;
+    std::string elemType = v->VarType.substr(1, v->VarType.size() - 2);
+    emitCilVarAddress(v);
+    cilCodeGen("ldc.i4 1024");
+    cilCodeGen("newarr " + toCilTypeToken(elemType));
+    cilCodeGen("stind.ref");
+}
+
+void Parser::emitCilDefaultReturn(const std::string& nifType) {
+    if (nifType == "Void") {
+        cilCodeGen("ret");
+    } else if (nifType == "Int" || nifType == "Bool") {
+        cilCodeGen("ldc.i4.0");
+        cilCodeGen("ret");
+    } else if (nifType == "Double") {
+        cilCodeGen("ldc.r8 0.0");
+        cilCodeGen("ret");
+    } else if (nifType == "String" || (nifType.size() > 2 && nifType.front() == '[')) {
+        cilCodeGen("ldnull");
+        cilCodeGen("ret");
+    } else if (sem.hasRecord(nifType)) {
+        std::string tmp = registerCilLocal("__defRet", nifType);
+        cilCodeGen("ldloca " + cilId(tmp));
+        cilCodeGen("initobj " + toCilTypeToken(nifType));
+        cilCodeGen("ldloc " + cilId(tmp));
+        cilCodeGen("ret");
+    } else {
+        cilCodeGen("ldnull");
+        cilCodeGen("ret");
+    }
+}
+
+void Parser::emitCilCall(const FuncSymb* fn) {
+    if (!fn) return;
+    std::string sig = "call " + toCilType(fn->returnType) + " Program::'<Main>" + fn->name + "'(";
+    for (size_t i = 0; i < fn->params.size(); ++i) {
+        if (i > 0) sig += ", ";
+        sig += toCilParamType(fn->params[i]);
+    }
+    sig += ")";
+    cilCodeGen(sig);
+}
+
+void Parser::emitCilPrint(const std::string& exprType) {
+    if (exprType == "Int") {
+        cilCodeGen("call void [mscorlib]System.Console::WriteLine(int32)");
+    } else if (exprType == "Double") {
+        cilCodeGen("call void [mscorlib]System.Console::WriteLine(float64)");
+    } else if (exprType == "Bool") {
+        cilCodeGen("call void [mscorlib]System.Console::WriteLine(bool)");
+    } else if (exprType == "String") {
+        cilCodeGen("call void [mscorlib]System.Console::WriteLine(string)");
+    } else if (sem.hasRecord(exprType)) {
+        cilCodeGen("box " + toCilTypeToken(exprType));
+        cilCodeGen("call void [mscorlib]System.Console::WriteLine(object)");
+    } else {
+        cilCodeGen("call void [mscorlib]System.Console::WriteLine(object)");
+    }
+}
+
+void Parser::emitCilReadConvert(const std::string& targetType) {
+    if (targetType == "Int") {
+        cilCodeGen("call int32 [mscorlib]System.Convert::ToInt32(string)");
+    } else if (targetType == "Double") {
+        cilCodeGen("call class [mscorlib]System.Globalization.CultureInfo [mscorlib]System.Globalization.CultureInfo::get_InvariantCulture()");
+        cilCodeGen("call float64 [mscorlib]System.Convert::ToDouble(string, class [mscorlib]System.IFormatProvider)");
+    } else if (targetType == "Bool") {
+        cilCodeGen("call bool [mscorlib]System.Convert::ToBoolean(string)");
+    }
+}
+
+void Parser::printCilCode() {
+    std::cout << "\n========== КП5: Трансляція у CIL (.NET CLR) ==========\n";
+    if (!cilRecords.empty()) {
+        std::cout << "\nОголошені записи (valuetype structs):\n";
+        for (const auto& rec : cilRecords) {
+            std::cout << "  record " << rec.name << " { ";
+            for (size_t i = 0; i < rec.fields.size(); ++i) {
+                if (i > 0) std::cout << ", ";
+                std::cout << rec.fields[i].first << ": " << toCilType(rec.fields[i].second);
+            }
+            std::cout << " }\n";
+        }
+    }
+    if (!cilGlobals.empty()) {
+        std::cout << "\nГлобальні статичні поля Program (.field static):\n";
+        for (const auto& g : cilGlobals) {
+            std::cout << "  " << std::left << std::setw(18) << g.cilName << g.cilType << "\n";
+        }
+    }
+    for (const auto& modName : moduleOrder) {
+        const CodeModule& mod = modules.at(modName);
+        std::cout << "\n----------------------------------------\n";
+        if (mod.name == "main") {
+            std::cout << "Метод: Program::Main() : void\n";
+        } else {
+            std::cout << "Метод: Program::'<Main>" << mod.name << "'(";
+            for (size_t i = 0; i < mod.params.size(); ++i) {
+                if (i > 0) std::cout << ", ";
+                std::cout << toCilParamType(mod.params[i]) << " " << mod.params[i].name;
+            }
+            std::cout << ") : " << toCilType(mod.nifReturnType) << "\n";
+        }
+        std::cout << "----------------------------------------\n";
+        if (!mod.cilLocals.empty()) {
+            std::cout << "Локальні змінні (.locals init):\n";
+            for (size_t i = 0; i < mod.cilLocals.size(); ++i) {
+                std::cout << "  [" << i << "] " << std::left << std::setw(18)
+                          << mod.cilLocals[i].second << mod.cilLocals[i].first << "\n";
+            }
+        }
+        std::cout << "Інструкції CIL:\n";
+        for (const auto& line : mod.cilCode) {
+            if (!line.empty() && line.back() == ':') {
+                std::cout << "  " << line << "\n";
+            } else {
+                std::cout << "    " << line << "\n";
+            }
+        }
+    }
+}
+
+bool Parser::saveCilCode(const std::string& fileName) {
+    std::ofstream f(fileName);
+    if (!f.is_open()) {
+        std::cerr << "[CodeGen Error] cannot open CIL output file: " << fileName << std::endl;
+        return false;
+    }
+
+    std::string asmName = fileName;
+    size_t slashPos = asmName.find_last_of("/\\");
+    if (slashPos != std::string::npos) {
+        asmName = asmName.substr(slashPos + 1);
+    }
+    size_t dotPos = asmName.rfind(".il");
+    if (dotPos != std::string::npos) {
+        asmName = asmName.substr(0, dotPos);
+    }
+    if (asmName.empty()) asmName = "program";
+
+    f << "// Referenced Assemblies\n";
+    f << ".assembly extern mscorlib\n";
+    f << "{\n";
+    f << "  .publickeytoken = (B7 7A 5C 56 19 34 E0 89 )\n";
+    f << "  .ver 4:0:0:0\n";
+    f << "}\n\n";
+
+    f << "// Our assembly\n";
+    f << ".assembly " << cilId(asmName) << "\n";
+    f << "{\n";
+    f << "  .hash algorithm 0x00008004\n";
+    f << "  .ver 0:0:0:0\n";
+    f << "}\n\n";
+
+    std::string modFile = asmName + ".exe";
+    bool quoteMod = false;
+    for (char c : modFile) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.')) {
+            quoteMod = true;
+            break;
+        }
+    }
+    f << ".module " << (quoteMod ? ("'" + modFile + "'") : modFile) << "\n\n";
+
+    for (const auto& rec : cilRecords) {
+        f << ".class public sequential ansi sealed beforefieldinit " << cilId(rec.name) << "\n";
+        f << "       extends [mscorlib]System.ValueType\n";
+        f << "{\n";
+        for (const auto& fld : rec.fields) {
+            f << "  .field public " << toCilType(fld.second) << " " << cilId(fld.first) << "\n";
+        }
+        f << "} // end of struct " << rec.name << "\n\n";
+    }
+
+    f << ".class private auto ansi beforefieldinit Program\n";
+    f << "       extends [mscorlib]System.Object\n";
+    f << "{\n";
+
+    if (!cilGlobals.empty()) {
+        for (const auto& g : cilGlobals) {
+            f << "  .field private static " << g.cilType << " " << cilId(g.cilName) << "\n";
+        }
+        f << "\n";
+    }
+
+    if (modules.count("main")) {
+        const CodeModule& mainMod = modules.at("main");
+        f << "  .method private hidebysig static void Main() cil managed\n";
+        f << "  {\n";
+        f << "    .entrypoint\n";
+        f << "    .maxstack 64\n";
+        if (!mainMod.cilLocals.empty()) {
+            f << "    .locals init (\n";
+            for (size_t i = 0; i < mainMod.cilLocals.size(); ++i) {
+                f << "      [" << i << "] " << mainMod.cilLocals[i].second << " " << cilId(mainMod.cilLocals[i].first);
+                if (i + 1 < mainMod.cilLocals.size()) f << ",";
+                f << "\n";
+            }
+            f << "    )\n";
+        }
+        f << "    call class [mscorlib]System.Threading.Thread [mscorlib]System.Threading.Thread::get_CurrentThread()\n";
+        f << "    call class [mscorlib]System.Globalization.CultureInfo [mscorlib]System.Globalization.CultureInfo::get_InvariantCulture()\n";
+        f << "    callvirt instance void [mscorlib]System.Threading.Thread::set_CurrentCulture(class [mscorlib]System.Globalization.CultureInfo)\n";
+
+        for (const auto& line : mainMod.cilCode) {
+            if (!line.empty() && line.back() == ':') {
+                f << "  " << line << "\n";
+            } else {
+                f << "    " << line << "\n";
+            }
+        }
+        f << "  } // end of method Program::Main\n\n";
+    }
+
+    for (const auto& modName : moduleOrder) {
+        if (modName == "main") continue;
+        const CodeModule& fnMod = modules.at(modName);
+        f << "  .method assembly hidebysig static " << toCilType(fnMod.nifReturnType) << "\n";
+        f << "          '<Main>" << fnMod.name << "'(";
+        for (size_t i = 0; i < fnMod.params.size(); ++i) {
+            if (i > 0) f << ", ";
+            f << toCilParamType(fnMod.params[i]) << " " << cilId(fnMod.params[i].name);
+        }
+        f << ") cil managed\n";
+        f << "  {\n";
+        f << "    .maxstack 64\n";
+        if (!fnMod.cilLocals.empty()) {
+            f << "    .locals init (\n";
+            for (size_t i = 0; i < fnMod.cilLocals.size(); ++i) {
+                f << "      [" << i << "] " << fnMod.cilLocals[i].second << " " << cilId(fnMod.cilLocals[i].first);
+                if (i + 1 < fnMod.cilLocals.size()) f << ",";
+                f << "\n";
+            }
+            f << "    )\n";
+        }
+        for (const auto& line : fnMod.cilCode) {
+            if (!line.empty() && line.back() == ':') {
+                f << "  " << line << "\n";
+            } else {
+                f << "    " << line << "\n";
+            }
+        }
+        f << "  } // end of method Program::'<Main>" << fnMod.name << "'\n\n";
+    }
+
+    f << "} // end of class Program\n";
+    f.close();
     return true;
 }
