@@ -5,6 +5,13 @@
 #include <unordered_map>
 #include <cstdlib>
 
+enum class VarStorage {
+    Global,
+    Local,
+    Param,
+    RefParam
+};
+
 struct VarSymb{
     std::string VarName;
     std::string VarType;
@@ -41,6 +48,10 @@ class semantic{
             scope.push_back({});
         }
 
+        size_t scopeDepth() const {
+            return scope.size();
+        }
+
         VarSymb* findVar(const std::string& lexem);
         void enter_scope();
         void exit_scope();
@@ -58,21 +69,22 @@ class semantic{
         FuncSymb* findFunc(const std::string& name);
 
         void declareRecord(const std::string& recName, const std::unordered_map<std::string, std::string>& fields);
-        bool hasRecord(const std::string& recName);
-        bool hasRecordField(const std::string& recName, const std::string& fieldName);
-        std::string getRecordFieldType(const std::string& recName, const std::string& fieldName);
+        bool hasRecord(const std::string& recName) const;
+        bool hasRecordField(const std::string& recName, const std::string& fieldName) const;
+        std::string getRecordFieldType(const std::string& recName, const std::string& fieldName) const;
 
         void declareTypealias(const std::string& alias, const std::string& realType) {
             tableOfTypealiases[alias] = realType;
         }
-        bool hasTypealias(const std::string& alias) {
+        bool hasTypealias(const std::string& alias) const {
             return tableOfTypealiases.find(alias) != tableOfTypealiases.end();
         }
-        std::string getTypealias(const std::string& alias) {
-            return tableOfTypealiases[alias];
+        std::string getTypealias(const std::string& alias) const {
+            auto it = tableOfTypealiases.find(alias);
+            return (it != tableOfTypealiases.end()) ? it->second : "";
         }
 
-        std::unordered_map<std::string, FuncSymb> getTableOfFuncs(){
+        std::unordered_map<std::string, FuncSymb> getTableOfFuncs() const {
             return tableOfFuncs;
         }
 };
