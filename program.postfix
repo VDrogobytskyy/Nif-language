@@ -2,22 +2,99 @@
 .version: 0.3
 
 .vars(
-	suuum	float
+	name	string
+	n	int
+	sum	int
+	i	int
+	__forEnd	int
+	power	float
 )
 
 .funcs(
+	square	int	1
 )
 
 .labels(
+	m1	28
+	m2	64
+	m3	36
+	m4	49
+	m5	58
 )
 
 .code(
-	suuum	l-val
+	name	l-val
+	"Nif"	string
+	=	assign_op
+	n	l-val
+	0	int
+	=	assign_op
+	sum	l-val
+	0	int
+	=	assign_op
+	"Hello, "	string
+	name	r-val
+	CAT	cat_op
+	"! Enter n:"	string
+	CAT	cat_op
+	OUT	out_op
+	n	l-val
+	INP	inp_op
+	s2i	conv
+	=	assign_op
+	n	r-val
+	0	int
+	<=	rel_op
+	m1	label
+	JF	jf
+	"n must be positive"	string
+	OUT	out_op
+	m2	label
+	JMP	jump
+	m1	label
+	:	colon
+	i	l-val
+	1	int
+	=	assign_op
+	__forEnd	l-val
+	n	r-val
+	=	assign_op
+	m3	label
+	:	colon
+	i	r-val
+	__forEnd	r-val
+	<=	rel_op
+	m5	label
+	JF	jf
+	sum	l-val
+	sum	r-val
+	i	r-val
+	square	CALL
+	+	math_op
+	=	assign_op
+	m4	label
+	:	colon
+	i	l-val
+	i	r-val
+	1	int
+	+	math_op
+	=	assign_op
+	m3	label
+	JMP	jump
+	m5	label
+	:	colon
+	"Sum of squares:"	string
+	OUT	out_op
+	sum	r-val
+	OUT	out_op
+	m2	label
+	:	colon
+	power	l-val
 	2	int
 	i2f	conv
 	3	int
 	i2f	conv
-	3	int
+	2	int
 	i2f	conv
 	^	pow_op
 	f2i	conv
@@ -26,6 +103,6 @@
 	f2i	conv
 	i2f	conv
 	=	assign_op
-	suuum	r-val
+	power	r-val
 	OUT	out_op
 )

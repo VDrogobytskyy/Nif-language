@@ -155,6 +155,7 @@ class Parser {
         void emitCilStoreIndirect(const std::string& nifType);
         void emitCilArrayLoad(const std::string& elemType);
         void emitCilDefaultArrayInit(const VarSymb* v);
+        void emitCilInitRecordArrays(const VarSymb* v, const std::string& recType, const std::vector<std::string>& prefixInstrs);
         void emitCilDefaultReturn(const std::string& nifType);
         void emitCilCall(const FuncSymb* fn);
         void emitCilPrint(const std::string& exprType);

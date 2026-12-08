@@ -170,6 +170,12 @@ void Parser::parseRecordDeclaration() {
         parseToken("", "identifier");
         parseToken(":", "punct");
         std::string fType = parseType();
+        if (fields.count(fId.lexeme)) {
+            std::cerr << "[Semantic Error]\nIn line: " << fId.line
+                      << ": DuplicateField - record '" << recId.lexeme
+                      << "' already contains field '" << fId.lexeme << "'\n" << std::endl;
+            exit(1);
+        }
         fields[fId.lexeme] = fType;
         cilRec.fields.push_back({fId.lexeme, fType});
     }
@@ -380,6 +386,8 @@ void Parser::parseVariableDeclaration() {
         emitCilStoreIndirect(delcared_type);                  // КП5
     } else if (v && delcared_type.size() > 2 && delcared_type.front() == '[' && delcared_type.back() == ']') {
         emitCilDefaultArrayInit(v);                           // КП5: виділення пам'яті масиву [T]
+    } else if (v && sem.hasRecord(delcared_type)) {
+        emitCilInitRecordArrays(v, delcared_type, {});        // КП5: ініціалізація масивів у полях record
     }
     if (trace) predIndt();
 }
@@ -431,7 +439,7 @@ void Parser::parseBlock() {
     sem.enter_scope();
 
     for (const auto& p : pendingParams) {
-        sem.declareVar(p.name, p.type, false, getSymb().line);
+        sem.declareVar(p.name, p.type, p.isConst, getSymb().line);
         VarSymb* v = sem.findVar(p.name);
         if (v) {
             v->isAssigned = true;
@@ -630,7 +638,7 @@ void Parser::parseForStatement() {
     cilCodeGen("ceq");
     cilCodeGen("brfalse " + mEnd);
 
-    pendingParams.push_back({iter.lexeme, "Int", false});
+    pendingParams.push_back({iter.lexeme, "Int", false, true});
     if (curMod) curMod->pendingPsmNames[iter.lexeme] = iName;
     if (curMod) curMod->pendingCilNames[iter.lexeme] = cilIName;
     if (curMod) curMod->loopLabels.push_back({mStep, mEnd});
@@ -770,12 +778,24 @@ void Parser::parseOutputStatement() {
     parseToken("print", "keyword");
     parseToken("(", "brackets_op");
     if (getSymb().lexeme != ")") {
+        SymbolRow argTok = getSymb();
         std::string exprType = parseExpression();
+        if (exprType == "Void") {
+            std::cerr << "[Semantic Error]\nIn line: " << argTok.line
+                      << ": InvalidPrintArgument - cannot print expression of type Void\n" << std::endl;
+            exit(1);
+        }
         postfixCodeGen("OUT", "out_op");
         emitCilPrint(exprType);
         while (getSymb().lexeme == ",") {
             parseToken(",", "punct");
+            argTok = getSymb();
             exprType = parseExpression();
+            if (exprType == "Void") {
+                std::cerr << "[Semantic Error]\nIn line: " << argTok.line
+                          << ": InvalidPrintArgument - cannot print expression of type Void\n" << std::endl;
+                exit(1);
+            }
             postfixCodeGen("OUT", "out_op");
             emitCilPrint(exprType);
         }
@@ -792,7 +812,8 @@ void Parser::parseReturnStatement() {
     hasReturn = true;
     parseToken("return", "keyword");
     if (curMod && curMod->name != "main") {
-        if (isStartOfExpression(getSymb())) {
+        bool hasExpr = isStartOfExpression(getSymb()) && (curMod->nifReturnType != "Void" || getSymb().line == retTok.line);
+        if (hasExpr) {
             std::string exprType = parseExpression();
             if (curMod->nifReturnType == "Double" && exprType == "Int") {
                 postfixCodeGen("i2f", "conv");
@@ -803,14 +824,19 @@ void Parser::parseReturnStatement() {
                           << "' expects " << curMod->nifReturnType << ", got " << exprType << "\n" << std::endl;
                 exit(1);
             }
+        } else if (curMod->nifReturnType != "Void") {
+            std::cerr << "[Semantic Error]\nIn line: " << retTok.line
+                      << ": MissingReturnValue - function '" << curMod->name
+                      << "' must return a value of type " << curMod->nifReturnType << "\n" << std::endl;
+            exit(1);
         }
         postfixCodeGen("RET", "RET");
         cilCodeGen("ret");
     } else {
-        if (isStartOfExpression(getSymb())) {
-            parseExpression();
-            postfixCodeGen("POP", "stack_op");
-            cilCodeGen("pop");
+        if (isStartOfExpression(getSymb()) && getSymb().line == retTok.line) {
+            std::cerr << "[Semantic Error]\nIn line: " << retTok.line
+                      << ": ReturnTypeMismatch - function 'main' expects Void, cannot return a value\n" << std::endl;
+            exit(1);
         }
         if (curMod) {
             if (curMod->exitLabel.empty()) curMod->exitLabel = createLabel();
@@ -1052,6 +1078,12 @@ std::string Parser::parseUnaryExpr() {
     if (s.lexeme == "+" || s.lexeme == "-") {
         parseToken(s.lexeme, "add_op");
         type = parseUnaryExpr();
+        if (type != "Int" && type != "Double") {
+            std::cerr << "[Semantic Error]\nIn line: " << s.line
+                      << ": TypeMismatch - unary '" << s.lexeme
+                      << "' requires Int or Double, got: " << type << "\n" << std::endl;
+            exit(1);
+        }
         if (s.lexeme == "-") {
             postfixCodeGen("NEG", "math_op");   // КП4
             cilCodeGen("neg");                    // КП5
@@ -1059,6 +1091,11 @@ std::string Parser::parseUnaryExpr() {
     } else if (s.lexeme == "!") {
         parseToken("!", "logical_op");
         type = parseUnaryExpr();
+        if (type != "Bool") {
+            std::cerr << "[Semantic Error]\nIn line: " << s.line
+                      << ": TypeMismatch - unary '!' requires Bool, got: " << type << "\n" << std::endl;
+            exit(1);
+        }
         postfixCodeGen("NOT", "bool_op");         // КП4
         cilCodeGen("ldc.i4.0");                   // КП5
         cilCodeGen("ceq");
@@ -1607,7 +1644,26 @@ std::string Parser::cilId(const std::string& name) const {
         "ref", "out", "in", "opt", "value", "error", "flag", "flags", "data",
         "size", "line", "file", "text", "type", "to", "at", "as", "is", "by",
         "filter", "handler", "try", "catch", "finally", "fault", "end", "default",
-        "pinned", "volatile", "unaligned", "tail", "constrained", "readonly"
+        "pinned", "volatile", "unaligned", "tail", "constrained", "readonly",
+        "array", "final", "vector", "date", "decimal", "currency", "struct", "enum",
+        "fixed", "stream", "storage", "variant", "native", "abstract", "virtual",
+        "interface", "nested", "literal", "custom", "il", "runtime", "explicit",
+        "unicode", "signed", "unsigned", "event", "property", "param", "marshal",
+        "export", "import", "global", "local", "leave", "sizeof", "switch", "break",
+        "beq", "bne", "blt", "bgt", "ble", "bge", "jmp", "calli", "arglist", "ldlen",
+        "record", "uint", "blob", "clsid", "wstring", "bytearray", "typedref",
+        "rethrow", "endfinally", "endfilter", "localloc", "cpobj", "cpblk", "initblk",
+        "ckfinite", "ldtoken", "ldftn", "ldvirtftn", "refanyval", "refanytype", "mkrefany",
+        "bstr", "tbstr", "lpstr", "lpwstr", "lptstr", "lpvoid", "lpstruct", "safearray",
+        "hresult", "idispatch", "iunknown", "syschar", "sysstring", "filetime", "carray",
+        "cf", "ole", "winapi", "lasterr", "nomangle", "bestfit", "charmaperror", "from",
+        "with", "strict", "newslot", "serializable", "synchronized", "forwardref",
+        "internalcall", "preservesig", "noinlining", "nooptimization", "optil", "vararg",
+        "cdecl", "stdcall", "fastcall", "thiscall", "famandassem", "famorassem",
+        "privatescope", "reqsecobj", "autochar", "notserialized", "initonly", "unmanaged",
+        "corflags", "subsystem", "imagebase", "filealignment", "stackreserve", "alignment",
+        "mresource", "publickey", "publickeytoken", "culture", "locale", "mscorlib",
+        "stored_object", "streamed_object", "blob_object"
     };
     bool needsQuotes = reserved.count(name) > 0 || name.empty() || (name[0] >= '0' && name[0] <= '9');
     if (!needsQuotes) {
@@ -1780,6 +1836,33 @@ void Parser::emitCilDefaultArrayInit(const VarSymb* v) {
     cilCodeGen("stind.ref");
 }
 
+void Parser::emitCilInitRecordArrays(const VarSymb* v, const std::string& recType,
+                                     const std::vector<std::string>& prefixInstrs) {
+    if (!v) return;
+    for (const auto& rec : cilRecords) {
+        if (rec.name != recType) continue;
+        for (const auto& fld : rec.fields) {
+            const std::string& fName = fld.first;
+            const std::string& fType = fld.second;
+            std::string step = "ldflda " + toCilType(fType) + " " + cilId(recType) + "::" + cilId(fName);
+            if (fType.size() > 2 && fType.front() == '[' && fType.back() == ']') {
+                std::string elemType = fType.substr(1, fType.size() - 2);
+                emitCilVarAddress(v);
+                for (const auto& instr : prefixInstrs) cilCodeGen(instr);
+                cilCodeGen(step);
+                cilCodeGen("ldc.i4 1024");
+                cilCodeGen("newarr " + toCilTypeToken(elemType));
+                cilCodeGen("stind.ref");
+            } else if (sem.hasRecord(fType)) {
+                auto nextPrefix = prefixInstrs;
+                nextPrefix.push_back(step);
+                emitCilInitRecordArrays(v, fType, nextPrefix);
+            }
+        }
+        break;
+    }
+}
+
 void Parser::emitCilDefaultReturn(const std::string& nifType) {
     if (nifType == "Void") {
         cilCodeGen("ret");
@@ -1927,11 +2010,13 @@ bool Parser::saveCilCode(const std::string& fileName) {
     f << "}\n\n";
 
     std::string modFile = asmName + ".exe";
-    bool quoteMod = false;
-    for (char c : modFile) {
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.')) {
-            quoteMod = true;
-            break;
+    bool quoteMod = modFile.empty() || (modFile[0] >= '0' && modFile[0] <= '9') || cilId(asmName) != asmName;
+    if (!quoteMod) {
+        for (char c : modFile) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.')) {
+                quoteMod = true;
+                break;
+            }
         }
     }
     f << ".module " << (quoteMod ? ("'" + modFile + "'") : modFile) << "\n\n";

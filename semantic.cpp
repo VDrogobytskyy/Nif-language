@@ -35,7 +35,7 @@ void semantic::declareVar(std::string lexem, std::string type, bool ifconst, int
     s.isConst = ifconst;
     s.VarType = type;
     bool isComposite = (type.size() > 2 && type.front() == '[' && type.back() == ']') || hasRecord(type);
-    s.isAssigned = isComposite;
+    s.isAssigned = !ifconst && isComposite;
     s.lineNum = line;
 
     curScope[lexem] = s;

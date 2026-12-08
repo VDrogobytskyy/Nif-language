@@ -27,6 +27,7 @@ struct FuncParam {
     std::string name;
     std::string type;
     bool isRef;
+    bool isConst = false;
 };
 struct FuncSymb {
     std::string name;

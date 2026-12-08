@@ -1,0 +1,32 @@
+.target: Postfix Machine
+.version: 0.3
+
+.vars(
+	x	int
+)
+
+.globVarList(
+	name
+	n
+	sum
+	i
+	__forEnd
+	power
+)
+
+.funcs(
+	square	int	1
+)
+
+.labels(
+)
+
+.code(
+	x	r-val
+	i2f	conv
+	2	int
+	i2f	conv
+	^	pow_op
+	f2i	conv
+	RET
+)

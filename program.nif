@@ -1,4 +1,24 @@
+fun square(x: Int): Int {
+    return x ** 2
+}
+
 fun main(): Void {
-    var suuum: Double = 2**3**3
-    print(suuum)
+    var name: String = "Nif"
+    var n: Int = 0
+    var sum: Int = 0
+
+    print("Hello, " + name + "! Enter n:")
+    read(&n)
+
+    if n <= 0 {
+        print("n must be positive")
+    } else {
+        for i in 1..n {
+            sum = sum + square(i)
+        }
+        print("Sum of squares:", sum)
+    }
+
+    var power: Double = 2**3**2
+    print(power)
 }
